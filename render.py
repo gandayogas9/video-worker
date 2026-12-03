@@ -29,7 +29,10 @@ def api_post(payload):
 def run(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
-        raise RuntimeError("Perintah gagal: " + " ".join(cmd[:3]) + "\n" + p.stderr[-600:])
+        err = p.stderr.strip()
+        if len(err) > 900:
+            err = err[:450] + "\n...\n" + err[-450:]
+        raise RuntimeError("Perintah gagal (%s): %s" % (cmd[0], err))
     return p.stdout
 
 
@@ -52,16 +55,19 @@ def duration(path):
 
 
 def fetch_logo(url, out):
+    """Unduh logo lalu ubah ke PNG lewat ffmpeg (sekaligus memvalidasi). Gagal = logo dilewati."""
     if not url:
         return False
     try:
         r = requests.get(url, timeout=60)
         if r.status_code == 200 and len(r.content) > 200:
-            open(out, "wb").write(r.content)
-            run(["ffprobe", "-v", "error", out])  # pastikan bisa dibaca ffmpeg
-            return True
+            raw = out + ".raw"
+            open(raw, "wb").write(r.content)
+            run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-frames:v", "1", out])
+            return os.path.exists(out)
+        print("logo dilewati: HTTP %s" % r.status_code)
     except Exception as e:  # noqa
-        print("logo dilewati:", e)
+        print("logo dilewati (bukan gambar yang valid?):", str(e)[:200])
     return False
 
 
@@ -80,21 +86,20 @@ def pexels_bg(query, out):
             files.sort(key=lambda f: -f["width"])
             if files:
                 open(out, "wb").write(requests.get(files[0]["link"], timeout=120).content)
-                return True
+                try:
+                    run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", out])
+                    return True
+                except RuntimeError:
+                    continue
     except Exception as e:  # noqa
         print("pexels dilewati:", e)
     return False
 
 
-def render_scene(i, text, narration, voice, color, bg_query, logo, tmp):
-    mp3 = "%s/s%d.mp3" % (tmp, i)
-    tts(narration, voice, mp3)
-    dur = duration(mp3) + 0.7
-    bg = "%s/bg%d.mp4" % (tmp, i)
-    has_bg = pexels_bg(bg_query, bg)
-
+def encode_scene(i, text, mp3, dur, color, bg, logo, tmp):
+    """bg / logo = path file atau None."""
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
-    if has_bg:
+    if bg:
         cmd += ["-stream_loop", "-1", "-i", bg]
     else:
         cmd += ["-f", "lavfi", "-i", "color=c=%s:s=%dx%d:r=30" % (color.replace("#", "0x"), W, H)]
@@ -105,21 +110,21 @@ def render_scene(i, text, narration, voice, color, bg_query, logo, tmp):
     fs = int(70 * S)
     lh = int(fs * 1.5)
     lines = textwrap.wrap(text, width=17) or [text]
-    chain = "[0:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,fps=30" % (W, H, W, H)
-    if has_bg:
+    chain = "[0:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,format=yuv420p,fps=30" % (W, H, W, H)
+    if bg:
         chain += ",eq=brightness=-0.12"
     chain += "[v0];"
     last = "v0"
     if logo:
-        chain += "[2:v]scale=%d:%d:force_original_aspect_ratio=decrease[lg];" % (int(420 * S), int(220 * S))
-        chain += "[%s][lg]overlay=(W-w)/2:%d[v1];" % (last, int(110 * S))
+        chain += "[2:v]scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba[lg];" % (int(420 * S), int(220 * S))
+        chain += "[%s][lg]overlay=(W-w)/2:%d:format=auto,format=yuv420p[v1];" % (last, int(110 * S))
         last = "v1"
     top = H / 2.0 - len(lines) * lh / 2.0
     for k, line in enumerate(lines):
         tf = "%s/t%d_%d.txt" % (tmp, i, k)
         open(tf, "w", encoding="utf-8").write(line)
         nxt = "d%d" % k
-        chain += ("[%s]drawtext=fontfile=%s:textfile=%s:fontsize=%d:fontcolor=white:"
+        chain += ("[%s]drawtext=fontfile=%s:textfile=%s:expansion=none:fontsize=%d:fontcolor=white:"
                   "x=(w-text_w)/2:y=%d:box=1:boxcolor=black@0.55:boxborderw=%d:alpha='min(1,t/0.6)'[%s];"
                   % (last, FONT, tf, fs, int(top + k * lh), int(16 * S), nxt))
         last = nxt
@@ -133,8 +138,30 @@ def render_scene(i, text, narration, voice, color, bg_query, logo, tmp):
     return out
 
 
+def render_scene(i, text, narration, voice, color, bg_query, logo, tmp):
+    mp3 = "%s/s%d.mp3" % (tmp, i)
+    tts(narration, voice, mp3)
+    dur = duration(mp3) + 0.7
+    bgp = "%s/bg%d.mp4" % (tmp, i)
+    bg = bgp if pexels_bg(bg_query, bgp) else None
+
+    # Coba lengkap dulu; jika gagal, buang bagian yang bermasalah (background / logo) agar video tetap jadi.
+    combos = []
+    for c in [(bg, logo), (bg, None), (None, logo), (None, None)]:
+        if c not in combos:
+            combos.append(c)
+    first_err = None
+    for use_bg, use_logo in combos:
+        try:
+            return encode_scene(i, text, mp3, dur, color, use_bg, use_logo, tmp)
+        except RuntimeError as e:
+            first_err = first_err or str(e)
+            print("scene %d gagal (bg=%s, logo=%s): %s" % (i, bool(use_bg), bool(use_logo), str(e)[:300]))
+    raise RuntimeError("Render scene %d gagal. %s" % (i, first_err))
+
+
 def build_video(item, tmp):
-    logo_path = "%s/logo.img" % tmp
+    logo_path = "%s/logo.png" % tmp
     logo = logo_path if fetch_logo(item.get("logo", ""), logo_path) else None
     voice, color = item["voice"], item["color"]
     scenes = item["script"]["scenes"]
@@ -183,7 +210,7 @@ def main():
         except Exception as e:  # noqa
             print("row %d ERROR: %s" % (row, e))
             try:
-                api_post({"action": "fail", "row": row, "error": str(e)[:400]})
+                api_post({"action": "fail", "row": row, "error": str(e)[:900]})
             except Exception as e2:  # noqa
                 print("gagal lapor error:", e2)
 
