@@ -1,0 +1,33 @@
+# Simpan sebagai: .github/workflows/render-videos.yml
+name: render-videos
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # cek antrean tiap 30 menit
+  workflow_dispatch:          # tombol "Run workflow" manual
+concurrency: render-videos
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+      WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+      PEXELS_KEY: ${{ secrets.PEXELS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Cek antrean
+        id: check
+        run: python render.py --check
+      - name: Install FFmpeg dan edge-tts
+        if: steps.check.outputs.count != '0'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install edge-tts
+      - name: Render dan upload
+        if: steps.check.outputs.count != '0'
+        run: python render.py
