@@ -9,6 +9,8 @@ PEXELS = os.environ.get("PEXELS_KEY", "")
 W = int(os.environ.get("VIDEO_W", "1080"))
 H = int(os.environ.get("VIDEO_H", "1920"))
 MAX_VIDEOS = int(os.environ.get("MAX_VIDEOS", "5"))
+ID_RATE = os.environ.get("ID_RATE", "+0%")     # kecepatan suara Indonesia
+EN_RATE = os.environ.get("EN_RATE", "-10%")    # frasa Inggris sedikit lebih lambat agar mudah ditiru
 FONT = os.environ.get("FONT_FILE", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 S = W / 1080.0  # skala ukuran font/logo
 
@@ -36,22 +38,78 @@ def run(cmd):
     return p.stdout
 
 
-def tts(text, voice, out):
+def tts(text, voice, out, rate="+0%"):
     err = None
     for _ in range(3):
         try:
-            subprocess.run(["edge-tts", "--voice", voice, "--text", text, "--write-media", out],
+            subprocess.run(["edge-tts", "--voice", voice, "--rate=%s" % rate, "--text=%s" % text, "--write-media", out],
                            check=True, capture_output=True, timeout=120)
             if os.path.exists(out) and os.path.getsize(out) > 1000:
                 return
         except Exception as e:  # noqa
             err = e
             time.sleep(3)
-    raise RuntimeError("TTS gagal: %s" % err)
+    raise RuntimeError("TTS gagal (%s): %s" % (voice, err))
+
+
+def build_narration(segments, voice_id, voice_en, tmp, i):
+    """Narasi campur: segmen 'id' dibaca suara Indonesia, segmen 'en' dibaca suara Inggris, disambung jeda singkat."""
+    parts = []
+    for k, sg in enumerate(segments):
+        text = (sg.get("text") or "").strip()
+        if not text:
+            continue
+        is_en = (sg.get("lang") or "id").lower().startswith("en")
+        voice, rate = (voice_en, EN_RATE) if is_en else (voice_id, ID_RATE)
+        path = "%s/n%d_%d.mp3" % (tmp, i, k)
+        tts(text, voice, path, rate)
+        parts.append(path)
+    if not parts:
+        raise RuntimeError("Narasi kosong")
+    if len(parts) == 1:
+        return parts[0]
+    out = "%s/narr%d.wav" % (tmp, i)
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for k, path in enumerate(parts):
+        cmd += ["-i", path]
+        if k < len(parts) - 1:
+            cmd += ["-f", "lavfi", "-t", "0.2", "-i", "anullsrc=r=44100:cl=stereo"]
+    n = len(parts) * 2 - 1
+    fl = "".join("[%d:a]aresample=44100,aformat=channel_layouts=stereo[a%d];" % (j, j) for j in range(n))
+    fl += "".join("[a%d]" % j for j in range(n)) + "concat=n=%d:v=0:a=1[o]" % n
+    cmd += ["-filter_complex", fl, "-map", "[o]", "-c:a", "pcm_s16le", out]
+    run(cmd)
+    return out
 
 
 def duration(path):
     return float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path]).strip())
+
+
+def remove_white_bg(path):
+    """Jadikan latar putih polos (yang menyentuh sudut gambar) transparan. Putih di dalam logo tetap aman."""
+    if os.environ.get("LOGO_REMOVE_WHITE", "1") == "0":
+        return
+    try:
+        from PIL import Image, ImageDraw, ImageFilter
+    except ImportError:
+        print("Pillow tidak terpasang, penghapusan latar logo dilewati")
+        return
+    im = Image.open(path).convert("RGBA")
+    w, h = im.size
+    corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+
+    def near_white(px):
+        return px[3] == 255 and min(px[:3]) >= 225
+
+    if sum(1 for c in corners if near_white(im.getpixel(c))) < 3:
+        return  # sudah transparan / latar bukan putih: biarkan
+    for c in corners:
+        if near_white(im.getpixel(c)):
+            ImageDraw.floodfill(im, c, (255, 255, 255, 0), thresh=40)
+    alpha = im.getchannel("A").filter(ImageFilter.MinFilter(3))  # kikis 1px agar tidak ada garis putih di tepi
+    im.putalpha(alpha)
+    im.save(path)
 
 
 def fetch_logo(url, out):
@@ -64,6 +122,10 @@ def fetch_logo(url, out):
             raw = out + ".raw"
             open(raw, "wb").write(r.content)
             run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-frames:v", "1", out])
+            try:
+                remove_white_bg(out)
+            except Exception as e:  # noqa
+                print("hapus latar logo dilewati:", str(e)[:200])
             return os.path.exists(out)
         print("logo dilewati: HTTP %s" % r.status_code)
     except Exception as e:  # noqa
@@ -109,7 +171,10 @@ def encode_scene(i, text, mp3, dur, color, bg, logo, tmp):
 
     fs = int(70 * S)
     lh = int(fs * 1.5)
-    lines = textwrap.wrap(text, width=17) or [text]
+    lines = []
+    for part in str(text).replace("\\n", "\n").split("\n"):
+        lines += textwrap.wrap(part.strip(), width=17)
+    lines = lines or [str(text)]
     chain = "[0:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,format=yuv420p,fps=30" % (W, H, W, H)
     if bg:
         chain += ",eq=brightness=-0.12"
@@ -138,9 +203,8 @@ def encode_scene(i, text, mp3, dur, color, bg, logo, tmp):
     return out
 
 
-def render_scene(i, text, narration, voice, color, bg_query, logo, tmp):
-    mp3 = "%s/s%d.mp3" % (tmp, i)
-    tts(narration, voice, mp3)
+def render_scene(i, text, segments, voice_id, voice_en, color, bg_query, logo, tmp):
+    mp3 = build_narration(segments, voice_id, voice_en, tmp, i)
     dur = duration(mp3) + 0.7
     bgp = "%s/bg%d.mp4" % (tmp, i)
     bg = bgp if pexels_bg(bg_query, bgp) else None
@@ -160,17 +224,26 @@ def render_scene(i, text, narration, voice, color, bg_query, logo, tmp):
     raise RuntimeError("Render scene %d gagal. %s" % (i, first_err))
 
 
+def segments_of(scene):
+    segs = scene.get("segments")
+    if segs:
+        return segs
+    return [{"lang": "id", "text": scene.get("narration", "")}]  # kompatibel dengan script format lama
+
+
 def build_video(item, tmp):
     logo_path = "%s/logo.png" % tmp
     logo = logo_path if fetch_logo(item.get("logo", ""), logo_path) else None
-    voice, color = item["voice"], item["color"]
-    scenes = item["script"]["scenes"]
+    voice_id = item.get("voice_id") or item.get("voice") or "id-ID-GadisNeural"
+    voice_en = item.get("voice_en") or "en-US-JennyNeural"
+    color = item["color"]
     parts = []
-    for i, s in enumerate(scenes):
-        parts.append(render_scene(i, s["on_screen_text"], s["narration"], voice, color,
-                                  s.get("bg_query") or item.get("prompt", ""), logo, tmp))
-    if item.get("cta"):
-        parts.append(render_scene(len(parts), item["cta"], item["cta"], voice, color, "", logo, tmp))
+    for i, sc in enumerate(item["script"]["scenes"]):
+        parts.append(render_scene(i, sc["on_screen_text"], segments_of(sc), voice_id, voice_en, color,
+                                  sc.get("bg_query") or item.get("prompt", ""), logo, tmp))
+    if item.get("cta"):  # opsional: kartu penutup tambahan
+        parts.append(render_scene(len(parts), item["cta"], [{"lang": "id", "text": item.get("cta_speech") or item["cta"]}],
+                                  voice_id, voice_en, color, "", logo, tmp))
     lst = "%s/list.txt" % tmp
     open(lst, "w").write("".join("file '%s'\n" % p for p in parts))
     final = "%s/final.mp4" % tmp
