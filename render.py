@@ -11,6 +11,10 @@ H = int(os.environ.get("VIDEO_H", "1920"))
 MAX_VIDEOS = int(os.environ.get("MAX_VIDEOS", "5"))
 ID_RATE = os.environ.get("ID_RATE", "+0%")     # kecepatan suara Indonesia
 EN_RATE = os.environ.get("EN_RATE", "-10%")    # frasa Inggris sedikit lebih lambat agar mudah ditiru
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
+GEMINI_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Aoede")
+_gem_ok = True  # dimatikan otomatis untuk sisa run jika Gemini TTS tidak tersedia / kuota habis
 FONT = os.environ.get("FONT_FILE", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 S = W / 1080.0  # skala ukuran font/logo
 
@@ -52,8 +56,56 @@ def tts(text, voice, out, rate="+0%"):
     raise RuntimeError("TTS gagal (%s): %s" % (voice, err))
 
 
+def gemini_tts(text, out):
+    """Suara lebih natural lewat Gemini TTS (kunci yang sama dengan script). Return True jika berhasil."""
+    global _gem_ok
+    if not (GEMINI_KEY and _gem_ok):
+        return False
+    r = None
+    prompt = ("Say in a warm, friendly, lively tone, like a young Indonesian English teacher chatting casually "
+              "with her students. Read English phrases clearly with a natural English accent: " + text)
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["AUDIO"],
+                                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE}}}}}
+    url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % GEMINI_TTS_MODEL
+    for attempt in range(3):
+        try:
+            r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120)
+            if r.status_code == 200:
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                b64 = next((p["inlineData"]["data"] for p in parts if "inlineData" in p), None)
+                if b64:
+                    raw = out + ".pcm"
+                    open(raw, "wb").write(base64.b64decode(b64))
+                    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", raw, out])
+                    return True
+                print("Gemini TTS: tidak ada audio, coba lagi")
+                time.sleep(3)
+                continue
+            print("Gemini TTS HTTP %s: %s" % (r.status_code, r.text[:200].replace("\n", " ")))
+            if r.status_code in (401, 403, 404):
+                _gem_ok = False
+                return False
+            if r.status_code == 429:
+                time.sleep(35)
+                continue
+            time.sleep(5 * (attempt + 1))
+        except Exception as e:  # noqa
+            print("Gemini TTS error:", str(e)[:200])
+            time.sleep(3)
+    if r is not None and getattr(r, "status_code", 0) == 429:
+        _gem_ok = False  # kuota habis: pakai edge-tts untuk sisa run ini
+    return False
+
+
 def build_narration(segments, voice_id, voice_en, tmp, i):
     """Narasi campur: segmen 'id' dibaca suara Indonesia, segmen 'en' dibaca suara Inggris, disambung jeda singkat."""
+    full = " ".join((sg.get("text") or "").strip() for sg in segments if (sg.get("text") or "").strip())
+    gpath = "%s/g%d.mp3" % (tmp, i)
+    if full and gemini_tts(full, gpath):
+        print("scene %d: suara Gemini TTS" % i)
+        return gpath
+    print("scene %d: suara edge-tts" % i)
     parts = []
     for k, sg in enumerate(segments):
         text = (sg.get("text") or "").strip()
@@ -158,6 +210,51 @@ def pexels_bg(query, out):
     return False
 
 
+def fit_caption(text, max_w):
+    """Maksimal 2 baris, pecah di jeda makna, ukuran font konsisten (otomatis mengecil jika perlu)."""
+    raw = [t.strip() for t in str(text).replace("\\n", "\n").split("\n") if t.strip()] or [str(text)]
+    try:
+        from PIL import ImageFont
+
+        def width(t, fs):
+            return ImageFont.truetype(FONT, fs).getlength(t)
+    except Exception:  # noqa
+        def width(t, fs):
+            return len(t) * fs * 0.62
+
+    def wrap_par(par, fs):
+        words = par.split()
+        if width(par, fs) <= max_w or len(words) < 2:
+            return [par]
+        best = None
+        for k in range(1, len(words)):  # pecah seimbang agar tidak ada baris yatim ("if...")
+            l1, l2 = " ".join(words[:k]), " ".join(words[k:])
+            m = max(width(l1, fs), width(l2, fs))
+            if m <= max_w and (best is None or m < best[0]):
+                best = (m, [l1, l2])
+        if best:
+            return best[1]
+        out, cur = [], ""
+        for w_ in words:
+            t = (cur + " " + w_).strip()
+            if width(t, fs) <= max_w or not cur:
+                cur = t
+            else:
+                out.append(cur)
+                cur = w_
+        return out + ([cur] if cur else [])
+
+    fs_max, fs_min = int(64 * S), int(44 * S)
+    lines, fs = raw, fs_min
+    for fs in range(fs_max, fs_min - 1, -2):
+        lines = []
+        for par in raw:
+            lines += wrap_par(par, fs)
+        if len(lines) <= 2:
+            break
+    return lines, fs
+
+
 def encode_scene(i, text, mp3, dur, color, bg, logo, tmp):
     """bg / logo = path file atau None."""
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
@@ -169,29 +266,28 @@ def encode_scene(i, text, mp3, dur, color, bg, logo, tmp):
     if logo:
         cmd += ["-i", logo]
 
-    fs = int(70 * S)
-    lh = int(fs * 1.5)
-    lines = []
-    for part in str(text).replace("\\n", "\n").split("\n"):
-        lines += textwrap.wrap(part.strip(), width=17)
-    lines = lines or [str(text)]
+    lines, fs = fit_caption(text, int(W * 0.80))
+    lh = int(fs * 1.42)
     chain = "[0:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,format=yuv420p,fps=30" % (W, H, W, H)
     if bg:
         chain += ",eq=brightness=-0.12"
     chain += "[v0];"
     last = "v0"
-    if logo:
-        chain += "[2:v]scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba[lg];" % (int(420 * S), int(220 * S))
-        chain += "[%s][lg]overlay=(W-w)/2:%d:format=auto,format=yuv420p[v1];" % (last, int(110 * S))
+    if logo:  # kecil (~12% lebar), pojok kiri atas, di dalam safe zone
+        chain += "[2:v]scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba[lg];" % (int(130 * S), int(130 * S))
+        chain += "[%s][lg]overlay=%d:%d:format=auto,format=yuv420p[v1];" % (last, int(54 * S), int(150 * S))
         last = "v1"
-    top = H / 2.0 - len(lines) * lh / 2.0
+    bottom = int(H * 0.74)  # caption berakhir di ~26% dari bawah (aman dari UI platform)
+    top = bottom - len(lines) * lh
     for k, line in enumerate(lines):
         tf = "%s/t%d_%d.txt" % (tmp, i, k)
         open(tf, "w", encoding="utf-8").write(line)
         nxt = "d%d" % k
-        chain += ("[%s]drawtext=fontfile=%s:textfile=%s:expansion=none:fontsize=%d:fontcolor=white:"
-                  "x=(w-text_w)/2:y=%d:box=1:boxcolor=black@0.55:boxborderw=%d:alpha='min(1,t/0.6)'[%s];"
-                  % (last, FONT, tf, fs, int(top + k * lh), int(16 * S), nxt))
+        col = "0xFFD84D" if (len(lines) == 2 and k == 1) else "white"  # baris kedua (frasa Inggris) kuning
+        chain += ("[%s]drawtext=fontfile=%s:textfile=%s:expansion=none:fontsize=%d:fontcolor=%s:"
+                  "x=(w-text_w)/2:y=%d:box=1:boxcolor=black@0.38:boxborderw=%d:"
+                  "shadowcolor=black@0.7:shadowx=2:shadowy=2:alpha='min(1,t/0.6)'[%s];"
+                  % (last, FONT, tf, fs, col, top + k * lh, int(14 * S), nxt))
         last = nxt
     chain += "[1:a]aresample=44100,apad[a]"
 
@@ -236,6 +332,8 @@ def build_video(item, tmp):
     logo = logo_path if fetch_logo(item.get("logo", ""), logo_path) else None
     voice_id = item.get("voice_id") or item.get("voice") or "id-ID-GadisNeural"
     voice_en = item.get("voice_en") or "en-US-JennyNeural"
+    global GEMINI_VOICE
+    GEMINI_VOICE = item.get("gemini_voice") or GEMINI_VOICE
     color = item["color"]
     parts = []
     for i, sc in enumerate(item["script"]["scenes"]):
