@@ -13,6 +13,7 @@ jobs:
       APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
       WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
       PEXELS_KEY: ${{ secrets.PEXELS_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
