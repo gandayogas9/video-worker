@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Worker render video: ambil antrean dari Apps Script -> TTS (edge-tts) -> FFmpeg -> upload balik ke Apps Script (Drive)."""
-import base64, json, os, random, subprocess, sys, tempfile, textwrap, time
+import base64, json, os, random, re, subprocess, sys, tempfile, textwrap, time
+from datetime import datetime, timedelta, timezone
 import requests
 
 URL = os.environ.get("APPS_SCRIPT_URL", "")
@@ -14,7 +15,7 @@ EN_RATE = os.environ.get("EN_RATE", "-10%")    # frasa Inggris sedikit lebih lam
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
 GEMINI_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Aoede")
-_gem_ok = True  # dimatikan otomatis untuk sisa run jika Gemini TTS tidak tersedia / kuota habis
+ALLOW_EDGE = os.environ.get("ALLOW_EDGE_FALLBACK", "0") == "1"  # default: JANGAN pakai suara robot; tunda saja
 FONT = os.environ.get("FONT_FILE", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 S = W / 1080.0  # skala ukuran font/logo
 
@@ -56,55 +57,149 @@ def tts(text, voice, out, rate="+0%"):
     raise RuntimeError("TTS gagal (%s): %s" % (voice, err))
 
 
-def gemini_tts(text, out):
-    """Suara lebih natural lewat Gemini TTS (kunci yang sama dengan script). Return True jika berhasil."""
-    global _gem_ok
-    if not (GEMINI_KEY and _gem_ok):
-        return False
-    r = None
-    prompt = ("Say in a warm, friendly, lively tone, like a young Indonesian English teacher chatting casually "
-              "with her students. Read English phrases clearly with a natural English accent: " + text)
+class VoiceUnavailable(Exception):
+    """Suara natural belum bisa dibuat (kuota habis / layanan bermasalah): video ditunda, bukan dipaksa pakai suara robot."""
+    def __init__(self, minutes, reason):
+        super().__init__(reason)
+        self.minutes, self.reason = int(minutes), reason
+
+
+class QuotaDaily(Exception):
+    pass
+
+
+class TransientVoice(Exception):
+    pass
+
+
+def minutes_until_pacific_midnight():
+    """Kuota harian Gemini reset tengah malam waktu Pasifik AS."""
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("America/Los_Angeles"))
+    except Exception:  # noqa
+        now = datetime.now(timezone(timedelta(hours=-8)))
+    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int((nxt - now).total_seconds() // 60) + 10
+
+
+def gemini_pcm(text, model):
+    """Satu permintaan TTS untuk seluruh narasi video. Return bytes PCM 24 kHz mono."""
+    prompt = ("Read the following like a warm, friendly young Indonesian English teacher chatting casually with her "
+              "students: lively, relaxed and natural, never robotic. Pronounce English phrases clearly with a natural "
+              "English accent. Pause briefly between paragraphs.\n\n" + text)
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseModalities": ["AUDIO"],
                                  "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE}}}}}
-    url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % GEMINI_TTS_MODEL
-    for attempt in range(3):
+    url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model
+    last = ""
+    for attempt in range(4):
         try:
-            r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120)
-            if r.status_code == 200:
-                parts = r.json()["candidates"][0]["content"]["parts"]
-                b64 = next((p["inlineData"]["data"] for p in parts if "inlineData" in p), None)
-                if b64:
-                    raw = out + ".pcm"
-                    open(raw, "wb").write(base64.b64decode(b64))
-                    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", raw, out])
-                    return True
-                print("Gemini TTS: tidak ada audio, coba lagi")
-                time.sleep(3)
-                continue
-            print("Gemini TTS HTTP %s: %s" % (r.status_code, r.text[:200].replace("\n", " ")))
-            if r.status_code in (401, 403, 404):
-                _gem_ok = False
-                return False
-            if r.status_code == 429:
-                time.sleep(35)
-                continue
-            time.sleep(5 * (attempt + 1))
+            r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=180)
         except Exception as e:  # noqa
-            print("Gemini TTS error:", str(e)[:200])
-            time.sleep(3)
-    if r is not None and getattr(r, "status_code", 0) == 429:
-        _gem_ok = False  # kuota habis: pakai edge-tts untuk sisa run ini
-    return False
+            last = str(e)[:150]
+            time.sleep(5 * (attempt + 1))
+            continue
+        if r.status_code == 200:
+            try:
+                parts = r.json()["candidates"][0]["content"]["parts"]
+            except Exception:  # noqa
+                parts = []
+            b64 = next((p["inlineData"]["data"] for p in parts if "inlineData" in p), None)
+            if b64:
+                return base64.b64decode(b64)
+            last = "respons tanpa audio"
+            time.sleep(4)
+            continue
+        txt = r.text or ""
+        flat = re.sub(r"[\s_]", "", txt).lower()
+        print("Gemini TTS (%s) HTTP %s: %s" % (model, r.status_code, txt[:160].replace("\n", " ")))
+        if r.status_code == 429:
+            if "perday" in flat or "daily" in flat:
+                raise QuotaDaily(model)
+            m = re.search(r'retryDelay"?\s*:\s*"?(\d+)', txt)
+            time.sleep(min((int(m.group(1)) if m else 35) + 3, 90))
+            last = "batas per menit"
+            continue
+        if r.status_code == 400 and "only be used for tts" in txt.lower().replace("\n", " "):
+            last = "model menghasilkan teks, bukan audio"  # gangguan sesekali pada model TTS: coba lagi
+            time.sleep(4)
+            continue
+        if r.status_code in (400, 401, 403, 404):
+            raise RuntimeError("Gemini TTS ditolak (HTTP %s, model %s): %s" % (r.status_code, model, txt[:200].replace("\n", " ")))
+        last = "HTTP %s" % r.status_code
+        time.sleep(8 * (attempt + 1))
+    raise TransientVoice(last)
+
+
+def scene_bounds(wav, texts):
+    """Pecah satu audio panjang menjadi per-scene: perkiraan dari panjang teks, dirapatkan ke jeda hening terdekat."""
+    total = duration(wav)
+    n = len(texts)
+    if n <= 1:
+        return [(0.0, total)]
+    lens = [max(len(t.strip()), 1) for t in texts]
+    cum, acc = [], 0
+    for L in lens:
+        acc += L
+        cum.append(acc)
+    est = [total * c / acc for c in cum[:-1]]
+    pr = subprocess.run(["ffmpeg", "-i", wav, "-af", "silencedetect=noise=-35dB:d=0.28", "-f", "null", "-"],
+                        capture_output=True, text=True)
+    starts = [float(x) for x in re.findall(r"silence_start: ([0-9.]+)", pr.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([0-9.]+)", pr.stderr)]
+    gaps = [((a + b) / 2.0, b - a) for a, b in zip(starts, ends) if 0.3 < (a + b) / 2.0 < total - 0.3]
+    window = max(2.0, total * 0.12)
+    used, bounds = set(), []
+    for t in est:
+        cand = [(abs(m - t) - 3 * d, i, m) for i, (m, d) in enumerate(gaps) if i not in used and abs(m - t) <= window]
+        if cand:
+            cand.sort()
+            used.add(cand[0][1])
+            bounds.append(cand[0][2])
+        else:
+            bounds.append(t)
+    bounds.sort()
+    edges = [0.0] + bounds + [total]
+    if any(edges[i + 1] - edges[i] < 1.0 for i in range(n)):  # terlalu pendek: pakai perkiraan murni
+        edges = [0.0] + est + [total]
+    return list(zip(edges[:-1], edges[1:]))
+
+
+def gemini_narration(scene_texts, tmp):
+    """Satu suara untuk satu video. Return [(wav_path, durasi)] per scene, atau raise VoiceUnavailable."""
+    full = "\n\n".join(t.strip() for t in scene_texts)
+    models = [m.strip() for m in GEMINI_TTS_MODEL.split(",") if m.strip()]
+    pcm, daily, transient = None, 0, ""
+    for model in models:
+        try:
+            pcm = gemini_pcm(full, model)
+            print("suara: Gemini TTS (%s, voice %s)" % (model, GEMINI_VOICE))
+            break
+        except QuotaDaily:
+            daily += 1
+        except TransientVoice as e:
+            transient = str(e)
+    if pcm is None:
+        if daily == len(models):
+            raise VoiceUnavailable(minutes_until_pacific_midnight(), "kuota harian suara Gemini habis")
+        raise VoiceUnavailable(15, "Gemini TTS sedang bermasalah (%s)" % (transient or "tidak diketahui"))
+    raw = "%s/narr_full.pcm" % tmp
+    open(raw, "wb").write(pcm)
+    full_wav = "%s/narr_full.wav" % tmp
+    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", raw, full_wav])
+    out = []
+    bounds = scene_bounds(full_wav, scene_texts)
+    for i, (a, b) in enumerate(bounds):
+        path = "%s/narr_s%d.wav" % (tmp, i)
+        run(["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.3f" % a, "-i", full_wav, "-t", "%.3f" % (b - a),
+             "-c:a", "pcm_s16le", path])
+        out.append((path, b - a))
+    return out
 
 
 def build_narration(segments, voice_id, voice_en, tmp, i):
     """Narasi campur: segmen 'id' dibaca suara Indonesia, segmen 'en' dibaca suara Inggris, disambung jeda singkat."""
-    full = " ".join((sg.get("text") or "").strip() for sg in segments if (sg.get("text") or "").strip())
-    gpath = "%s/g%d.mp3" % (tmp, i)
-    if full and gemini_tts(full, gpath):
-        print("scene %d: suara Gemini TTS" % i)
-        return gpath
     print("scene %d: suara edge-tts" % i)
     parts = []
     for k, sg in enumerate(segments):
@@ -299,9 +394,7 @@ def encode_scene(i, text, mp3, dur, color, bg, logo, tmp):
     return out
 
 
-def render_scene(i, text, segments, voice_id, voice_en, color, bg_query, logo, tmp):
-    mp3 = build_narration(segments, voice_id, voice_en, tmp, i)
-    dur = duration(mp3) + 0.7
+def render_scene(i, text, audio, dur, color, bg_query, logo, tmp):
     bgp = "%s/bg%d.mp4" % (tmp, i)
     bg = bgp if pexels_bg(bg_query, bgp) else None
 
@@ -313,7 +406,7 @@ def render_scene(i, text, segments, voice_id, voice_en, color, bg_query, logo, t
     first_err = None
     for use_bg, use_logo in combos:
         try:
-            return encode_scene(i, text, mp3, dur, color, use_bg, use_logo, tmp)
+            return encode_scene(i, text, audio, dur, color, use_bg, use_logo, tmp)
         except RuntimeError as e:
             first_err = first_err or str(e)
             print("scene %d gagal (bg=%s, logo=%s): %s" % (i, bool(use_bg), bool(use_logo), str(e)[:300]))
@@ -335,13 +428,30 @@ def build_video(item, tmp):
     global GEMINI_VOICE
     GEMINI_VOICE = item.get("gemini_voice") or GEMINI_VOICE
     color = item["color"]
+    scenes = item["script"]["scenes"]
+    seg_lists = [segments_of(sc) for sc in scenes]
+    texts = [" ".join((sg.get("text") or "").strip() for sg in segs if (sg.get("text") or "").strip()) for segs in seg_lists]
+
+    narr = None
+    if GEMINI_KEY:
+        try:
+            narr = gemini_narration(texts, tmp)  # satu suara natural untuk seluruh video
+        except VoiceUnavailable:
+            if not ALLOW_EDGE:
+                raise  # tunda video, jangan pakai suara robot
+            print("PERINGATAN: Gemini TTS tidak tersedia, memakai edge-tts (ALLOW_EDGE_FALLBACK=1)")
+    if narr is None:
+        narr = []
+        for i, segs in enumerate(seg_lists):
+            path = build_narration(segs, voice_id, voice_en, tmp, i)
+            narr.append((path, duration(path)))
+
     parts = []
-    for i, sc in enumerate(item["script"]["scenes"]):
-        parts.append(render_scene(i, sc["on_screen_text"], segments_of(sc), voice_id, voice_en, color,
+    for i, sc in enumerate(scenes):
+        audio, d = narr[i]
+        pad = 0.7 if i == len(scenes) - 1 else 0.15
+        parts.append(render_scene(i, sc["on_screen_text"], audio, d + pad, color,
                                   sc.get("bg_query") or item.get("prompt", ""), logo, tmp))
-    if item.get("cta"):  # opsional: kartu penutup tambahan
-        parts.append(render_scene(len(parts), item["cta"], [{"lang": "id", "text": item.get("cta_speech") or item["cta"]}],
-                                  voice_id, voice_en, color, "", logo, tmp))
     lst = "%s/list.txt" % tmp
     open(lst, "w").write("".join("file '%s'\n" % p for p in parts))
     final = "%s/final.mp4" % tmp
@@ -357,12 +467,18 @@ def main():
     if not q.get("ok"):
         sys.exit("Queue error: %s" % q.get("error"))
     rows = q.get("rows", [])
+    pause_until = float(q.get("pause_until") or 0)
+    paused = pause_until > time.time() * 1000
+    if paused:
+        print("Antrean dijeda (kuota suara) sampai %s UTC" % datetime.fromtimestamp(pause_until / 1000, timezone.utc).strftime("%d %b %H:%M"))
     if "--check" in sys.argv:
         out = os.environ.get("GITHUB_OUTPUT")
-        line = "count=%d\n" % len(rows)
+        line = "count=%d\n" % (0 if paused else len(rows))
         if out:
             open(out, "a").write(line)
         print(line.strip())
+        return
+    if paused:
         return
     for item in rows[:MAX_VIDEOS]:
         row = item["row"]
@@ -378,6 +494,13 @@ def main():
             if not res.get("ok"):
                 raise RuntimeError("Upload ditolak: %s" % res.get("error"))
             print("row %d DONE: %s" % (row, res.get("link")))
+        except VoiceUnavailable as e:
+            print("row %d DITUNDA %d menit: %s" % (row, e.minutes, e.reason))
+            try:
+                api_post({"action": "defer", "row": row, "minutes": e.minutes, "reason": e.reason})
+            except Exception as e2:  # noqa
+                print("gagal melaporkan penundaan:", e2)
+            break  # hentikan run ini; dilanjutkan otomatis setelah jeda
         except Exception as e:  # noqa
             print("row %d ERROR: %s" % (row, e))
             try:
